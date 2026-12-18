@@ -162,6 +162,10 @@ private:
 
   void handleConfirmSleep(const Event &event);
 
+  //! Redoes the cursor capture from leave() if the cursor is away, after macOS undid it
+  void recaptureCursor();
+  void removeRecaptureObservers();
+
   bool checkAXPermissions();
 
   // global hotkey operating mode
@@ -260,6 +264,8 @@ private:
   int m_warpPendingEvents = 0;
   int m_rehideAttempts = 0;
   CGPoint m_warpDelta = CGPointZero;
+  void *m_screensDidWakeObserver = nullptr; // NSWorkspace observer token, retained
+  void *m_screenLockedObserver = nullptr;   // NSDistributedNotificationCenter observer token, retained
 
   // keyboard stuff
   OSXKeyState *m_keyState;

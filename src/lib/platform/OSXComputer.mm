@@ -95,6 +95,14 @@ static void setBlankCursorNow()
   }
 }
 
+// from the event tap thread, which mustn't wait on the main thread
+static void setBlankCursorLater()
+{
+  dispatch_async(dispatch_get_main_queue(), ^{
+    setBlankCursor();
+  });
+}
+
 static void removeCursorShields()
 {
   for (NSWindow *shield in s_cursorShields) {
@@ -137,10 +145,50 @@ static void showCursorShields()
   });
 }
 
+// where the cursor waits while away. if anything shows it (the lock screen does, on lock and on wake), only the
+// tip of the arrow is on screen: the image extends right and down from the hot spot, past the edge. mid-edge, so
+// clear of hot corners and the menu bar, and on an edge the dock isn't on
+static CGPoint parkPointOffScreenEdge(CGPoint fallback)
+{
+  uint32_t count = 0;
+  CGDirectDisplayID displays[16];
+  if (CGGetActiveDisplayList(16, displays, &count) != kCGErrorSuccess || count == 0) {
+    return fallback;
+  }
+
+  bool dockOnRight = false;
+  if (CFPropertyListRef orientation = CFPreferencesCopyAppValue(CFSTR("orientation"), CFSTR("com.apple.dock"))) {
+    dockOnRight = CFGetTypeID(orientation) == CFStringGetTypeID() &&
+                  CFStringCompare((CFStringRef)orientation, CFSTR("right"), 0) == kCFCompareEqualTo;
+    CFRelease(orientation);
+  }
+
+  // no display can be beyond the edge chosen, so the cursor can't cross onto one
+  CGRect edgeDisplay = CGDisplayBounds(displays[0]);
+  for (uint32_t i = 1; i < count; ++i) {
+    const CGRect bounds = CGDisplayBounds(displays[i]);
+    if (dockOnRight ? CGRectGetMaxY(bounds) > CGRectGetMaxY(edgeDisplay)
+                    : CGRectGetMaxX(bounds) > CGRectGetMaxX(edgeDisplay)) {
+      edgeDisplay = bounds;
+    }
+  }
+
+  if (dockOnRight) {
+    return CGPointMake(floor(CGRectGetMidX(edgeDisplay)), CGRectGetMaxY(edgeDisplay) - 1);
+  }
+  return CGPointMake(CGRectGetMaxX(edgeDisplay) - 1, floor(CGRectGetMidY(edgeDisplay)));
+}
+
 static void hideCursorShields()
 {
   dispatch_async(dispatch_get_main_queue(), ^{
+    const bool wereShown = s_cursorShields.count > 0;
     removeCursorShields();
+
+    // undo the blank image, since not every window under the cursor sets its own when it moves
+    if (wereShown) {
+      [NSCursor.arrowCursor set];
+    }
   });
 }
 
@@ -233,6 +281,29 @@ OSXComputer::OSXComputer(IEventQueue *events, bool isPrimary, bool enableLangSyn
       handleConfirmSleep(e);
     });
 
+    // locking the screen and waking the displays undo the capture from leave(): the cursor is shown, and the
+    // pointer drawn on screen follows the mouse even though the cursor position stays parked, so the shield
+    // and the drift check in onMouseMove can't catch it
+    m_events->addHandler(EventTypes::OsxComputerRecaptureCursor, getEventTarget(), [this](const auto &) {
+      recaptureCursor();
+    });
+    m_screensDidWakeObserver = [[NSWorkspace.sharedWorkspace.notificationCenter
+        addObserverForName:NSWorkspaceScreensDidWakeNotification
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification *) {
+                  LOG_DEBUG("screens woke");
+                  m_events->addEvent(Event(EventTypes::OsxComputerRecaptureCursor, getEventTarget()));
+                }] retain];
+    m_screenLockedObserver = [[NSDistributedNotificationCenter.defaultCenter
+        addObserverForName:@"com.apple.screenIsLocked"
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification *) {
+                  LOG_DEBUG("screen locked");
+                  m_events->addEvent(Event(EventTypes::OsxComputerRecaptureCursor, getEventTarget()));
+                }] retain];
+
     // create thread for monitoring system power state.
     *m_pmThreadReady = false;
     m_carbonLoopMutex = new Mutex();
@@ -241,6 +312,7 @@ OSXComputer::OSXComputer(IEventQueue *events, bool isPrimary, bool enableLangSyn
     m_pmWatchThread = new Thread(new TMethodJob<OSXComputer>(this, &OSXComputer::watchSystemPowerThread));
   } catch (...) {
     m_events->removeHandler(EventTypes::OsxComputerConfirmSleep, getEventTarget());
+    removeRecaptureObservers();
     if (m_switchEventHandlerRef != 0) {
       RemoveEventHandler(m_switchEventHandlerRef);
     }
@@ -288,6 +360,7 @@ OSXComputer::~OSXComputer()
   delete m_pmMutex;
 
   m_events->removeHandler(EventTypes::OsxComputerConfirmSleep, getEventTarget());
+  removeRecaptureObservers();
 
   RemoveEventHandler(m_switchEventHandlerRef);
 
@@ -922,7 +995,7 @@ void OSXComputer::leave()
     setBlankCursorNow();
 
     // move off the dock before the shield covers it, or the dock stays magnified
-    m_parkedCursor = CGPointMake(m_xCenter, m_yCenter);
+    m_parkedCursor = parkPointOffScreenEdge(CGPointMake(m_xCenter, m_yCenter));
     CGWarpMouseCursorPosition(m_parkedCursor);
 
     // a warp sends no event, and the dock only lets go of the cursor (and unmagnifies) when it sees one leave it.
@@ -1178,12 +1251,19 @@ bool OSXComputer::onMouseMove(CGEventRef event)
       m_warpPendingEvents = kWarpPendingEventLimit;
     }
 
-    // the dock refuses the hide in leave(), and keeps refusing for a while after a slow approach
+    // the dock refuses the hide in leave(), and keeps refusing for a while after a slow approach. later, the lock
+    // screen shows the cursor, and so does the drawn pointer crossing onto another display: it can move with the
+    // mouse while the cursor position stays parked, which the drift check above can't see
+    if (m_rehideAttempts == 0 && CGCursorIsVisible()) {
+      LOG_DEBUG("cursor shown while away, hiding it again");
+      m_rehideAttempts = 1;
+      setBlankCursorLater();
+    }
     if (m_rehideAttempts > 0) {
       CGDisplayShowCursor(m_displayID);
       CGDisplayHideCursor(m_displayID);
       if (!CGCursorIsVisible()) {
-        LOG_DEBUG("re-hid cursor after parking, attempts: %d", m_rehideAttempts);
+        LOG_DEBUG("re-hid cursor while away, attempts: %d", m_rehideAttempts);
         m_rehideAttempts = 0;
       } else {
         m_rehideAttempts++;
@@ -1701,6 +1781,54 @@ void OSXComputer::handleConfirmSleep(const Event &event)
       IOAllowPowerChange(m_pmRootPort, messageArg);
     }
   }
+}
+
+void OSXComputer::removeRecaptureObservers()
+{
+  m_events->removeHandler(EventTypes::OsxComputerRecaptureCursor, getEventTarget());
+  if (m_screensDidWakeObserver != nullptr) {
+    id observer = (id)m_screensDidWakeObserver;
+    [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:observer];
+    [observer release];
+    m_screensDidWakeObserver = nullptr;
+  }
+  if (m_screenLockedObserver != nullptr) {
+    id observer = (id)m_screenLockedObserver;
+    [NSDistributedNotificationCenter.defaultCenter removeObserver:observer];
+    [observer release];
+    m_screenLockedObserver = nullptr;
+  }
+}
+
+void OSXComputer::recaptureCursor()
+{
+  if (!m_isPrimary || m_isOnComputer) {
+    return;
+  }
+
+  // macOS also resets the blank cursor image, which the shields set again
+  showCursorShields();
+
+  CGDisplayShowCursor(m_displayID);
+  CGDisplayHideCursor(m_displayID);
+  if (CGCursorIsVisible()) {
+    m_rehideAttempts = 1;
+  }
+
+  // after the hide, which re-couples
+  CGEventRef liveEvent = CGEventCreate(nullptr);
+  const CGPoint live = CGEventGetLocation(liveEvent);
+  CFRelease(liveEvent);
+  CGWarpMouseCursorPosition(m_parkedCursor);
+  CGAssociateMouseAndMouseCursorPosition(false);
+  if (live.x != m_parkedCursor.x || live.y != m_parkedCursor.y) {
+    m_warpDelta = CGPointMake(m_parkedCursor.x - live.x, m_parkedCursor.y - live.y);
+    m_warpPendingEvents = kWarpPendingEventLimit;
+  }
+
+  LOG_DEBUG(
+      "recaptured cursor while away, was at: %.2f,%.2f, visible: %d", live.x, live.y, CGCursorIsVisible()
+  );
 }
 
 bool OSXComputer::checkAXPermissions()
