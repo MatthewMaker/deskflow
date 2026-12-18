@@ -162,6 +162,10 @@ private:
 
   void handleConfirmSleep(const Event &event);
 
+  //! Redoes the cursor capture from leave() if the cursor is away, after macOS undid it
+  void recaptureCursor();
+  //! Stops recapturing on screen lock and display wake
+  void removeRecaptureObservers();
   //! Makes the next mouse deltas discount a warp from \p from to the park point
   void expectWarpFrom(CGPoint from);
   //! Warps the cursor back to the park point and freezes it there, after it moved to \p from
@@ -265,6 +269,8 @@ private:
   int m_warpPendingEvents = 0;
   int m_rehideAttempts = 0;
   CGPoint m_warpDelta = CGPointZero;
+  void *m_screensDidWakeObserver = nullptr; // NSWorkspace observer token, retained
+  void *m_screenLockedObserver = nullptr;   // NSDistributedNotificationCenter observer token, retained
 
   // keyboard stuff
   OSXKeyState *m_keyState;

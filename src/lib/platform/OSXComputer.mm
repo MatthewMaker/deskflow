@@ -80,6 +80,14 @@ static CGPoint liveCursorPosition()
   return position;
 }
 
+// the show keeps the hide count balanced, so that one show in enter() is enough
+static bool rehideCursor(CGDirectDisplayID display)
+{
+  CGDisplayShowCursor(display);
+  CGDisplayHideCursor(display);
+  return !CGCursorIsVisible();
+}
+
 // must be called on the main thread
 static void setBlankCursor()
 {
@@ -255,6 +263,27 @@ OSXComputer::OSXComputer(IEventQueue *events, bool isPrimary, bool enableLangSyn
       handleConfirmSleep(e);
     });
 
+    // locking the screen and waking the displays undo the capture from leave(): the cursor is shown, and the
+    // pointer drawn on screen follows the mouse even though the cursor position stays parked, so the shield
+    // and the drift check in onMouseMove can't catch it
+    m_events->addHandler(EventTypes::OsxComputerRecaptureCursor, getEventTarget(), [this](const auto &) {
+      recaptureCursor();
+    });
+    void (^recapture)(NSNotification *) = ^(NSNotification *notification) {
+      LOG_DEBUG("recapture after: '%s'", notification.name.UTF8String);
+      m_events->addEvent(Event(EventTypes::OsxComputerRecaptureCursor, getEventTarget()));
+    };
+    m_screensDidWakeObserver =
+        [[NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceScreensDidWakeNotification
+                                                                     object:nil
+                                                                      queue:nil
+                                                                 usingBlock:recapture] retain];
+    m_screenLockedObserver =
+        [[NSDistributedNotificationCenter.defaultCenter addObserverForName:@"com.apple.screenIsLocked"
+                                                                    object:nil
+                                                                     queue:nil
+                                                                usingBlock:recapture] retain];
+
     // create thread for monitoring system power state.
     *m_pmThreadReady = false;
     m_carbonLoopMutex = new Mutex();
@@ -263,6 +292,7 @@ OSXComputer::OSXComputer(IEventQueue *events, bool isPrimary, bool enableLangSyn
     m_pmWatchThread = new Thread(new TMethodJob<OSXComputer>(this, &OSXComputer::watchSystemPowerThread));
   } catch (...) {
     m_events->removeHandler(EventTypes::OsxComputerConfirmSleep, getEventTarget());
+    removeRecaptureObservers();
     if (m_switchEventHandlerRef != 0) {
       RemoveEventHandler(m_switchEventHandlerRef);
     }
@@ -310,6 +340,7 @@ OSXComputer::~OSXComputer()
   delete m_pmMutex;
 
   m_events->removeHandler(EventTypes::OsxComputerConfirmSleep, getEventTarget());
+  removeRecaptureObservers();
 
   RemoveEventHandler(m_switchEventHandlerRef);
 
@@ -1200,9 +1231,7 @@ bool OSXComputer::onMouseMove(CGEventRef event)
       setBlankCursorLater();
     }
     if (m_rehideAttempts > 0) {
-      CGDisplayShowCursor(m_displayID);
-      CGDisplayHideCursor(m_displayID);
-      if (!CGCursorIsVisible()) {
+      if (rehideCursor(m_displayID)) {
         LOG_DEBUG("re-hid cursor while away, attempts: %d", m_rehideAttempts);
         m_rehideAttempts = 0;
       } else {
@@ -1723,6 +1752,20 @@ void OSXComputer::handleConfirmSleep(const Event &event)
   }
 }
 
+void OSXComputer::removeRecaptureObservers()
+{
+  m_events->removeHandler(EventTypes::OsxComputerRecaptureCursor, getEventTarget());
+  auto remove = [](NSNotificationCenter *center, void *&observer) {
+    if (observer != nullptr) {
+      [center removeObserver:(id)observer];
+      [(id)observer release];
+      observer = nullptr;
+    }
+  };
+  remove(NSWorkspace.sharedWorkspace.notificationCenter, m_screensDidWakeObserver);
+  remove(NSDistributedNotificationCenter.defaultCenter, m_screenLockedObserver);
+}
+
 // one of the next few raw deltas includes the warp distance, which would bounce back onto this computer
 void OSXComputer::expectWarpFrom(CGPoint from)
 {
@@ -1737,6 +1780,25 @@ void OSXComputer::pinCursorAtPark(CGPoint from)
   if (from.x != m_parkedCursor.x || from.y != m_parkedCursor.y) {
     expectWarpFrom(from);
   }
+}
+
+void OSXComputer::recaptureCursor()
+{
+  if (!m_isPrimary || m_isOnComputer) {
+    return;
+  }
+
+  // macOS also resets the blank cursor image, which the shields set again
+  showCursorShields();
+
+  // if this fails, onMouseMove keeps trying
+  const bool hidden = rehideCursor(m_displayID);
+
+  // also freezes it again, which the lock or wake may have undone
+  const CGPoint live = liveCursorPosition();
+  pinCursorAtPark(live);
+
+  LOG_DEBUG("recaptured cursor while away, was at: %.2f,%.2f, visible: %d", live.x, live.y, !hidden);
 }
 
 bool OSXComputer::checkAXPermissions()
