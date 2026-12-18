@@ -145,6 +145,59 @@ static void showCursorShields()
   });
 }
 
+// whether the point is on the dock's edge of the display the dock is showing on. its window covers that whole
+// display, so its bounds only say which display
+static bool isOnDockEdge(CGPoint point)
+{
+  CFArrayRef windows = CGWindowListCopyWindowInfo(
+      kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID
+  );
+  if (windows == nullptr) {
+    return false;
+  }
+
+  const int dockLevel = CGWindowLevelForKey(kCGDockWindowLevelKey);
+  CGRect display = CGRectNull;
+  for (CFIndex i = 0; i < CFArrayGetCount(windows); ++i) {
+    auto window = (CFDictionaryRef)CFArrayGetValueAtIndex(windows, i);
+    auto owner = (CFStringRef)CFDictionaryGetValue(window, kCGWindowOwnerName);
+    auto name = (CFStringRef)CFDictionaryGetValue(window, kCGWindowName);
+    auto layer = (CFNumberRef)CFDictionaryGetValue(window, kCGWindowLayer);
+    auto boundsDict = (CFDictionaryRef)CFDictionaryGetValue(window, kCGWindowBounds);
+    int level = 0;
+    if (owner != nullptr && name != nullptr && layer != nullptr && boundsDict != nullptr &&
+        CFStringCompare(owner, CFSTR("Dock"), 0) == kCFCompareEqualTo &&
+        CFStringCompare(name, CFSTR("Dock"), 0) == kCFCompareEqualTo &&
+        CFNumberGetValue(layer, kCFNumberIntType, &level) && level == dockLevel &&
+        CGRectMakeWithDictionaryRepresentation(boundsDict, &display)) {
+      break;
+    }
+    display = CGRectNull;
+  }
+  CFRelease(windows);
+  if (CGRectIsNull(display) || !CGRectContainsPoint(CGRectInset(display, -1, -1), point)) {
+    return false;
+  }
+
+  CFPropertyListRef orientation = CFPreferencesCopyAppValue(CFSTR("orientation"), CFSTR("com.apple.dock"));
+  auto isOrientation = [orientation](CFStringRef value) {
+    return orientation != nullptr && CFGetTypeID(orientation) == CFStringGetTypeID() &&
+           CFStringCompare((CFStringRef)orientation, value, 0) == kCFCompareEqualTo;
+  };
+  bool onEdge = false;
+  if (isOrientation(CFSTR("left"))) {
+    onEdge = point.x <= CGRectGetMinX(display) + 1;
+  } else if (isOrientation(CFSTR("right"))) {
+    onEdge = point.x >= CGRectGetMaxX(display) - 2;
+  } else {
+    onEdge = point.y >= CGRectGetMaxY(display) - 2;
+  }
+  if (orientation != nullptr) {
+    CFRelease(orientation);
+  }
+  return onEdge;
+}
+
 // where the cursor waits while away. if anything shows it (the lock screen does, on lock and on wake), only the
 // tip of the arrow is on screen: the image extends right and down from the hot spot, past the edge. mid-edge, so
 // clear of hot corners and the menu bar, and on an edge the dock isn't on
@@ -177,6 +230,50 @@ static CGPoint parkPointOffScreenEdge(CGPoint fallback)
     return CGPointMake(floor(CGRectGetMidX(edgeDisplay)), CGRectGetMaxY(edgeDisplay) - 1);
   }
   return CGPointMake(CGRectGetMaxX(edgeDisplay) - 1, floor(CGRectGetMidY(edgeDisplay)));
+}
+
+// a window that always takes the mouse at the park point. the warp tells the app under the cursor that it arrived,
+// and the shields block the mouse too late to stop that, since a window only does a frame or more after it's ordered
+// in. this one is ordered in long before. costs a dead pixel on the edge while on this computer
+static NSWindow *s_parkGuard = nil;
+
+static void placeParkGuard(CGPoint park)
+{
+  dispatch_async(dispatch_get_main_queue(), ^{
+    // cocoa's y is up from the bottom of the primary display
+    const CGFloat primaryHeight = CGDisplayBounds(CGMainDisplayID()).size.height;
+    const NSRect frame = NSMakeRect(park.x, primaryHeight - (park.y + 1), 1, 2);
+    if (s_parkGuard != nil && NSEqualRects(s_parkGuard.frame, frame)) {
+      return;
+    }
+    if (s_parkGuard == nil) {
+      s_parkGuard = [[NSWindow alloc] initWithContentRect:frame
+                                                styleMask:NSWindowStyleMaskBorderless
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+      s_parkGuard.releasedWhenClosed = NO;
+      s_parkGuard.opaque = NO;
+      s_parkGuard.backgroundColor = NSColor.clearColor;
+      s_parkGuard.hasShadow = NO;
+      s_parkGuard.ignoresMouseEvents = NO; // or the transparent window would pass the mouse through
+      s_parkGuard.level = NSScreenSaverWindowLevel;
+      s_parkGuard.collectionBehavior =
+          NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorStationary |
+          NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
+    }
+    [s_parkGuard setFrame:frame display:NO];
+    [s_parkGuard orderFrontRegardless];
+    LOG_DEBUG("park guard at: %.0f,%.0f", park.x, park.y);
+  });
+}
+
+static void removeParkGuard()
+{
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [s_parkGuard orderOut:nil];
+    [s_parkGuard release];
+    s_parkGuard = nil;
+  });
 }
 
 static void hideCursorShields()
@@ -839,6 +936,11 @@ void OSXComputer::hideCursor()
 
 void OSXComputer::enable()
 {
+  if (m_isPrimary) {
+    isOnDockEdge(CGPointZero); // the first window list is slow, so not at the first leave
+    placeParkGuard(parkPointOffScreenEdge(CGPointMake(m_xCenter, m_yCenter)));
+  }
+
   // watch the clipboard
   m_clipboardTimer = m_events->newTimer(1.0, nullptr);
   m_events->addHandler(EventTypes::Timer, m_clipboardTimer, [this](const auto &) { checkClipboards(); });
@@ -898,6 +1000,7 @@ void OSXComputer::enable()
 
 void OSXComputer::disable()
 {
+  removeParkGuard();
   hideCursorShields();
   showCursor();
 
@@ -994,40 +1097,44 @@ void OSXComputer::leave()
 
     setBlankCursorNow();
 
-    // move off the dock before the shield covers it, or the dock stays magnified
     m_parkedCursor = parkPointOffScreenEdge(CGPointMake(m_xCenter, m_yCenter));
-    CGWarpMouseCursorPosition(m_parkedCursor);
-
-    // a warp sends no event, and the dock only lets go of the cursor (and unmagnifies) when it sees one leave it.
-    // posted below our hid tap, so onMouseMove never sees it
-    CGEventRef parkMove = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, m_parkedCursor, kCGMouseButtonLeft);
-    CGEventPost(kCGSessionEventTap, parkMove);
-    CFRelease(parkMove);
 
     // the next event's raw delta includes the warp distance, which would bounce back onto this computer
     m_warpDelta = CGPointMake(m_parkedCursor.x - exit.x, m_parkedCursor.y - exit.y);
     m_warpPendingEvents = kWarpPendingEventLimit;
+
+    // away before the warp, so no event reaches an app at the park point: from here the tap sends them all to the
+    // client. hideCursor() re-couples, so it goes first
+    hideCursor();
+    avoidHesitatingCursor();
+    CGAssociateMouseAndMouseCursorPosition(false);
+    m_isOnComputer = false;
+
+    // move off the dock before the shield covers it, or the dock stays magnified
+    CGWarpMouseCursorPosition(m_parkedCursor);
+    const bool exitOnDock = isOnDockEdge(exit); // after the warp, which mustn't wait on the window list
+
+    // a warp sends no event, and the dock only lets go of the cursor (and unmagnifies) when it sees one leave it.
+    // only when leaving from the dock, since the app under the park point gets the move too, and sees hover.
+    // posted below our hid tap, so onMouseMove never sees it
+    if (exitOnDock) {
+      CGEventRef parkMove = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, m_parkedCursor, kCGMouseButtonLeft);
+      CGEventPost(kCGSessionEventTap, parkMove);
+      CFRelease(parkMove);
+    }
+
     LOG_DEBUG(
-        "parking cursor, exit: %.2f,%.2f, park: %.0f,%.0f, warp: %+.2f,%+.2f", exit.x, exit.y, m_parkedCursor.x,
-        m_parkedCursor.y, m_warpDelta.x, m_warpDelta.y
+        "parking cursor, exit: %.2f,%.2f%s, park: %.0f,%.0f, warp: %+.2f,%+.2f", exit.x, exit.y,
+        exitOnDock ? " (dock)" : "", m_parkedCursor.x, m_parkedCursor.y, m_warpDelta.x, m_warpDelta.y
     );
 
     showCursorShields();
+    placeParkGuard(m_parkedCursor); // in case the dock moved since, for the next leave
     m_rehideAttempts = 1;
+    return;
   }
 
   hideCursor();
-
-  if (m_isPrimary) {
-    avoidHesitatingCursor();
-
-    // capture the mouse: freeze the cursor so no local app sees motion while on
-    // a client (onMouseMove reads raw deltas instead). must follow hideCursor(),
-    // which re-associates. re-coupled in enter()/disable().
-    CGAssociateMouseAndMouseCursorPosition(false);
-  }
-
-  // now off computer
   m_isOnComputer = false;
 }
 
@@ -1341,6 +1448,9 @@ void OSXComputer::displayReconfigurationCallback(
     LOG_VERBOSE("event: computer changed shape; refreshing dimensions");
     if (!computer->updateComputerShape(displayID, flags)) {
       LOG_ERR("failed to update computer shape during display reconfiguration");
+    }
+    if (computer->m_isPrimary) {
+      placeParkGuard(parkPointOffScreenEdge(CGPointMake(computer->m_xCenter, computer->m_yCenter)));
     }
   }
 }
@@ -1826,9 +1936,7 @@ void OSXComputer::recaptureCursor()
     m_warpPendingEvents = kWarpPendingEventLimit;
   }
 
-  LOG_DEBUG(
-      "recaptured cursor while away, was at: %.2f,%.2f, visible: %d", live.x, live.y, CGCursorIsVisible()
-  );
+  LOG_DEBUG("recaptured cursor while away, was at: %.2f,%.2f, visible: %d", live.x, live.y, CGCursorIsVisible());
 }
 
 bool OSXComputer::checkAXPermissions()
