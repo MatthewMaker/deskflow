@@ -1122,7 +1122,6 @@ void OSXComputer::leave()
     for (const bool down : {true, false}) {
       CGEventRef escape = CGEventCreateKeyboardEvent(nullptr, kVK_Escape, down);
       CGEventSetFlags(escape, kCGEventFlagMaskCommand);
-      CGEventSetLocation(escape, m_parkedCursor); // handled after the warp, and would move the cursor back
       CGEventPost(kCGSessionEventTap, escape);
       CFRelease(escape);
     }
