@@ -271,6 +271,39 @@ static CGPoint parkPointOffScreenEdge(CGPoint fallback)
   return CGPointMake(CGRectGetMaxX(edgeDisplay) - 1, floor(CGRectGetMidY(edgeDisplay)));
 }
 
+// a window that always takes the mouse at the park point. the warp tells the app under the cursor that it arrived,
+// and the shields block the mouse too late to stop that, since a window only does a frame or more after it's ordered
+// in. this one is ordered in long before. costs a dead pixel on the edge while on this computer
+static NSWindow *s_parkGuard = nil;
+
+static void placeParkGuard(CGPoint park)
+{
+  dispatch_async(dispatch_get_main_queue(), ^{
+    // cocoa's y is up from the bottom of the primary display
+    const CGFloat primaryHeight = CGDisplayBounds(CGMainDisplayID()).size.height;
+    const NSRect frame = NSMakeRect(park.x, primaryHeight - (park.y + 1), 1, 2);
+    if (s_parkGuard != nil && NSEqualRects(s_parkGuard.frame, frame)) {
+      return;
+    }
+    if (s_parkGuard == nil) {
+      s_parkGuard = newMouseBlockingWindow(frame);
+    } else {
+      [s_parkGuard setFrame:frame display:NO];
+      [s_parkGuard orderFrontRegardless];
+    }
+    LOG_DEBUG("park guard at: %.0f,%.0f", park.x, park.y);
+  });
+}
+
+static void removeParkGuard()
+{
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [s_parkGuard orderOut:nil];
+    [s_parkGuard release];
+    s_parkGuard = nil;
+  });
+}
+
 static void hideCursorShields()
 {
   dispatch_async(dispatch_get_main_queue(), ^{
@@ -934,6 +967,7 @@ void OSXComputer::enable()
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
       dockDisplay();
     });
+    placeParkGuard(parkPoint());
   }
 
   // watch the clipboard
@@ -995,6 +1029,7 @@ void OSXComputer::enable()
 
 void OSXComputer::disable()
 {
+  removeParkGuard();
   hideCursorShields();
   showCursor();
 
@@ -1124,6 +1159,7 @@ void OSXComputer::leave()
   );
 
   showCursorShields();
+  placeParkGuard(m_parkedCursor); // in case the dock moved since, for the next leave
   m_rehideAttempts = 1;
 }
 
@@ -1434,6 +1470,9 @@ void OSXComputer::displayReconfigurationCallback(
     LOG_VERBOSE("event: computer changed shape; refreshing dimensions");
     if (!computer->updateComputerShape(displayID, flags)) {
       LOG_ERR("failed to update computer shape during display reconfiguration");
+    }
+    if (computer->m_isPrimary) {
+      placeParkGuard(computer->parkPoint());
     }
   }
 }
