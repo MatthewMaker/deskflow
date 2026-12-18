@@ -165,6 +165,9 @@ private:
   //! Redoes the cursor capture from leave() if the cursor is away, after macOS undid it
   void recaptureCursor();
   void removeRecaptureObservers();
+  CGPoint parkPoint() const;
+  void expectWarpFrom(CGPoint from);
+  void pinCursorAtPark(CGPoint from);
 
   bool checkAXPermissions();
 
