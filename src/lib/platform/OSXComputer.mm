@@ -145,6 +145,58 @@ static void showCursorShields()
   });
 }
 
+enum class DockEdge
+{
+  Bottom,
+  Left,
+  Right
+};
+
+static DockEdge dockEdge()
+{
+  DockEdge edge = DockEdge::Bottom;
+  if (CFPropertyListRef orientation = CFPreferencesCopyAppValue(CFSTR("orientation"), CFSTR("com.apple.dock"))) {
+    if (CFGetTypeID(orientation) == CFStringGetTypeID()) {
+      if (CFStringCompare((CFStringRef)orientation, CFSTR("left"), 0) == kCFCompareEqualTo) {
+        edge = DockEdge::Left;
+      } else if (CFStringCompare((CFStringRef)orientation, CFSTR("right"), 0) == kCFCompareEqualTo) {
+        edge = DockEdge::Right;
+      }
+    }
+    CFRelease(orientation);
+  }
+  return edge;
+}
+
+// where the cursor waits while away. if anything shows it (the lock screen does, on lock and on wake), only the
+// tip of the arrow is on screen: the image extends right and down from the hot spot, past the edge. mid-edge, so
+// clear of hot corners and the menu bar, and on an edge the dock isn't on
+static CGPoint parkPointOffScreenEdge(CGPoint fallback)
+{
+  uint32_t count = 0;
+  CGDirectDisplayID displays[16];
+  if (CGGetActiveDisplayList(16, displays, &count) != kCGErrorSuccess || count == 0) {
+    return fallback;
+  }
+
+  const bool dockOnRight = dockEdge() == DockEdge::Right;
+
+  // no display can be beyond the edge chosen, so the cursor can't cross onto one
+  CGRect edgeDisplay = CGDisplayBounds(displays[0]);
+  for (uint32_t i = 1; i < count; ++i) {
+    const CGRect bounds = CGDisplayBounds(displays[i]);
+    if (dockOnRight ? CGRectGetMaxY(bounds) > CGRectGetMaxY(edgeDisplay)
+                    : CGRectGetMaxX(bounds) > CGRectGetMaxX(edgeDisplay)) {
+      edgeDisplay = bounds;
+    }
+  }
+
+  if (dockOnRight) {
+    return CGPointMake(floor(CGRectGetMidX(edgeDisplay)), CGRectGetMaxY(edgeDisplay) - 1);
+  }
+  return CGPointMake(CGRectGetMaxX(edgeDisplay) - 1, floor(CGRectGetMidY(edgeDisplay)));
+}
+
 static void hideCursorShields()
 {
   dispatch_async(dispatch_get_main_queue(), ^{
@@ -959,7 +1011,7 @@ void OSXComputer::leave()
     setBlankCursorNow();
 
     // move off the dock before the shield covers it, or the dock stays magnified
-    m_parkedCursor = CGPointMake(m_xCenter, m_yCenter);
+    m_parkedCursor = parkPoint();
     CGWarpMouseCursorPosition(m_parkedCursor);
 
     // a warp sends no event, and the dock only lets go of the cursor (and unmagnifies) when it sees one leave it.
@@ -1754,6 +1806,11 @@ void OSXComputer::removeRecaptureObservers()
   };
   remove(NSWorkspace.sharedWorkspace.notificationCenter, m_screensDidWakeObserver);
   remove(NSDistributedNotificationCenter.defaultCenter, m_screenLockedObserver);
+}
+
+CGPoint OSXComputer::parkPoint() const
+{
+  return parkPointOffScreenEdge(CGPointMake(m_xCenter, m_yCenter));
 }
 
 // the next event's raw delta includes the warp distance, which would bounce back onto this computer
