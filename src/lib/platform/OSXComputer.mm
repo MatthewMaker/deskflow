@@ -1076,6 +1076,8 @@ bool OSXComputer::canLeave()
 void OSXComputer::leave()
 {
   if (m_isPrimary) {
+    m_parkedCursor = parkPointOffScreenEdge(CGPointMake(m_xCenter, m_yCenter));
+
     // away from this computer we never see Command released (the client gets it), so an open app switcher would
     // stay up and keep the cursor visible. cancel it, below our hid tap so the client doesn't get the escape.
     // the switcher can't be open without Command held, which also covers a Command release the tap missed
@@ -1085,6 +1087,7 @@ void OSXComputer::leave()
       for (const bool down : {true, false}) {
         CGEventRef escape = CGEventCreateKeyboardEvent(nullptr, kVK_Escape, down);
         CGEventSetFlags(escape, kCGEventFlagMaskCommand);
+        CGEventSetLocation(escape, m_parkedCursor); // handled after the warp, and would move the cursor back
         CGEventPost(kCGSessionEventTap, escape);
         CFRelease(escape);
       }
@@ -1096,8 +1099,6 @@ void OSXComputer::leave()
     CFRelease(exitEvent);
 
     setBlankCursorNow();
-
-    m_parkedCursor = parkPointOffScreenEdge(CGPointMake(m_xCenter, m_yCenter));
 
     // the next event's raw delta includes the warp distance, which would bounce back onto this computer
     m_warpDelta = CGPointMake(m_parkedCursor.x - exit.x, m_parkedCursor.y - exit.y);
