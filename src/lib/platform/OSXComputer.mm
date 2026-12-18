@@ -1083,63 +1083,60 @@ bool OSXComputer::canLeave()
 
 void OSXComputer::leave()
 {
-  if (m_isPrimary) {
-    // away from this computer we never see Command released (the client gets it), so an open app switcher would
-    // stay up and keep the cursor visible. cancel it, below our hid tap so the client doesn't get the escape.
-    // the switcher can't be open without Command held, which also covers a Command release the tap missed
-    const bool commandHeld =
-        (CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & kCGEventFlagMaskCommand) != 0;
-    if (m_appSwitcherOpen.exchange(false) && commandHeld) {
-      for (const bool down : {true, false}) {
-        CGEventRef escape = CGEventCreateKeyboardEvent(nullptr, kVK_Escape, down);
-        CGEventSetFlags(escape, kCGEventFlagMaskCommand);
-        CGEventPost(kCGSessionEventTap, escape);
-        CFRelease(escape);
-      }
-      LOG_DEBUG("closing app switcher");
-    }
-
-    const CGPoint exit = liveCursorPosition();
-
-    setBlankCursorNow();
-
-    // move off the dock before the shield covers it, or the dock stays magnified
-    m_parkedCursor = parkPoint();
-    CGWarpMouseCursorPosition(m_parkedCursor);
-    const bool exitOnDock = isOnDockEdge(exit); // after the warp, which mustn't wait on the window list
-
-    // a warp sends no event, and the dock only lets go of the cursor (and unmagnifies) when it sees one leave it.
-    // only when leaving from the dock, since the app under the park point gets the move too, and sees hover.
-    // posted below our hid tap, so onMouseMove never sees it
-    if (exitOnDock) {
-      CGEventRef parkMove = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, m_parkedCursor, kCGMouseButtonLeft);
-      CGEventPost(kCGSessionEventTap, parkMove);
-      CFRelease(parkMove);
-    }
-
-    expectWarpFrom(exit);
-    LOG_DEBUG(
-        "parking cursor, exit: %.2f,%.2f%s, park: %.0f,%.0f, warp: %+.2f,%+.2f", exit.x, exit.y,
-        exitOnDock ? " (dock)" : "", m_parkedCursor.x, m_parkedCursor.y, m_warpDelta.x, m_warpDelta.y
-    );
-
-    showCursorShields();
-    m_rehideAttempts = 1;
+  if (!m_isPrimary) {
+    hideCursor();
+    m_isOnComputer = false;
+    return;
   }
 
+  m_parkedCursor = parkPoint();
+
+  // away from this computer we never see Command released (the client gets it), so an open app switcher would
+  // stay up and keep the cursor visible. cancel it, below our hid tap so the client doesn't get the escape.
+  // the switcher can't be open without Command held, which also covers a Command release the tap missed
+  const bool commandHeld = (CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & kCGEventFlagMaskCommand) != 0;
+  if (m_appSwitcherOpen.exchange(false) && commandHeld) {
+    for (const bool down : {true, false}) {
+      CGEventRef escape = CGEventCreateKeyboardEvent(nullptr, kVK_Escape, down);
+      CGEventSetFlags(escape, kCGEventFlagMaskCommand);
+      CGEventPost(kCGSessionEventTap, escape);
+      CFRelease(escape);
+    }
+    LOG_DEBUG("closing app switcher");
+  }
+
+  const CGPoint exit = liveCursorPosition();
+
+  setBlankCursorNow();
+  expectWarpFrom(exit);
+
+  // away before the warp, so no event reaches an app at the park point: from here the tap sends them all to the
+  // client. hideCursor() re-couples, so it goes first
   hideCursor();
+  avoidHesitatingCursor();
+  CGAssociateMouseAndMouseCursorPosition(false);
+  m_isOnComputer = false;
 
-  if (m_isPrimary) {
-    avoidHesitatingCursor();
+  // move off the dock before the shield covers it, or the dock stays magnified
+  CGWarpMouseCursorPosition(m_parkedCursor);
+  const bool exitOnDock = isOnDockEdge(exit); // after the warp, which mustn't wait on the window list
 
-    // capture the mouse: freeze the cursor so no local app sees motion while on
-    // a client (onMouseMove reads raw deltas instead). must follow hideCursor(),
-    // which re-associates. re-coupled in enter()/disable().
-    CGAssociateMouseAndMouseCursorPosition(false);
+  // a warp sends no event, and the dock only lets go of the cursor (and unmagnifies) when it sees one leave it.
+  // only when leaving from the dock, since the app under the park point gets the move too, and sees hover.
+  // posted below our hid tap, so onMouseMove never sees it
+  if (exitOnDock) {
+    CGEventRef parkMove = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, m_parkedCursor, kCGMouseButtonLeft);
+    CGEventPost(kCGSessionEventTap, parkMove);
+    CFRelease(parkMove);
   }
 
-  // now off computer
-  m_isOnComputer = false;
+  LOG_DEBUG(
+      "parking cursor, exit: %.2f,%.2f%s, park: %.0f,%.0f, warp: %+.2f,%+.2f", exit.x, exit.y,
+      exitOnDock ? " (dock)" : "", m_parkedCursor.x, m_parkedCursor.y, m_warpDelta.x, m_warpDelta.y
+  );
+
+  showCursorShields();
+  m_rehideAttempts = 1;
 }
 
 bool OSXComputer::setClipboard(ClipboardID, const IClipboard *src)
