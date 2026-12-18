@@ -37,10 +37,12 @@
 #include <AppKit/NSEvent.h>
 #include <AvailabilityMacros.h>
 #include <IOKit/hidsystem/event_status_driver.h>
+#include <algorithm>
 #include <dispatch/dispatch.h>
 #include <libproc.h>
 #include <mach-o/dyld.h>
 #include <math.h>
+#include <vector>
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -88,6 +90,21 @@ static bool rehideCursor(CGDirectDisplayID display)
   return !CGCursorIsVisible();
 }
 
+static std::vector<CGRect> activeDisplayBounds()
+{
+  uint32_t count = 0;
+  CGDirectDisplayID displays[16];
+  if (CGGetActiveDisplayList(16, displays, &count) != kCGErrorSuccess) {
+    return {};
+  }
+  std::vector<CGRect> bounds;
+  bounds.reserve(count);
+  for (uint32_t i = 0; i < count; ++i) {
+    bounds.push_back(CGDisplayBounds(displays[i]));
+  }
+  return bounds;
+}
+
 // must be called on the main thread
 static void setBlankCursor()
 {
@@ -99,7 +116,7 @@ static void setBlankCursor()
   [s_blankCursor set];
 }
 
-// before the park warp, so the cursor is already blank when it lands at the center
+// before the park warp, so the cursor is already blank when it lands at the park point
 static void setBlankCursorNow()
 {
   if (NSThread.isMainThread) {
@@ -159,6 +176,52 @@ static void showCursorShields()
     setBlankCursor();
     LOG_DEBUG("cursor shield shown on displays: %lu", (unsigned long)s_cursorShields.count);
   });
+}
+
+enum class DockEdge
+{
+  Bottom,
+  Left,
+  Right
+};
+
+static DockEdge dockEdge()
+{
+  DockEdge edge = DockEdge::Bottom;
+  if (CFPropertyListRef orientation = CFPreferencesCopyAppValue(CFSTR("orientation"), CFSTR("com.apple.dock"))) {
+    if (CFGetTypeID(orientation) == CFStringGetTypeID()) {
+      if (CFStringCompare((CFStringRef)orientation, CFSTR("left"), 0) == kCFCompareEqualTo) {
+        edge = DockEdge::Left;
+      } else if (CFStringCompare((CFStringRef)orientation, CFSTR("right"), 0) == kCFCompareEqualTo) {
+        edge = DockEdge::Right;
+      }
+    }
+    CFRelease(orientation);
+  }
+  return edge;
+}
+
+// where the cursor waits while away. if anything shows it (the lock screen does, on lock and on wake), only the
+// tip of the arrow is on screen: the image extends right and down from the hot spot, past the edge. mid-edge, so
+// clear of hot corners and the menu bar, and on an edge the dock isn't on
+static CGPoint parkPointOffScreenEdge(CGPoint fallback)
+{
+  const auto displays = activeDisplayBounds();
+  if (displays.empty()) {
+    return fallback;
+  }
+
+  const bool dockOnRight = dockEdge() == DockEdge::Right;
+
+  // no display can be beyond the edge chosen, so the cursor can't cross onto one
+  const CGRect edgeDisplay = *std::ranges::max_element(displays, {}, [&](const CGRect &bounds) {
+    return dockOnRight ? CGRectGetMaxY(bounds) : CGRectGetMaxX(bounds);
+  });
+
+  if (dockOnRight) {
+    return CGPointMake(floor(CGRectGetMidX(edgeDisplay)), CGRectGetMaxY(edgeDisplay) - 1);
+  }
+  return CGPointMake(CGRectGetMaxX(edgeDisplay) - 1, floor(CGRectGetMidY(edgeDisplay)));
 }
 
 static void hideCursorShields()
@@ -973,7 +1036,7 @@ void OSXComputer::leave()
     setBlankCursorNow();
 
     // move off the dock before the shield covers it, or the dock stays magnified
-    m_parkedCursor = CGPointMake(m_xCenter, m_yCenter);
+    m_parkedCursor = parkPoint();
     CGWarpMouseCursorPosition(m_parkedCursor);
 
     // a warp sends no event, and the dock only lets go of the cursor (and unmagnifies) when it sees one leave it.
@@ -1764,6 +1827,11 @@ void OSXComputer::removeRecaptureObservers()
   };
   remove(NSWorkspace.sharedWorkspace.notificationCenter, m_screensDidWakeObserver);
   remove(NSDistributedNotificationCenter.defaultCenter, m_screenLockedObserver);
+}
+
+CGPoint OSXComputer::parkPoint() const
+{
+  return parkPointOffScreenEdge(CGPointMake(m_xCenter, m_yCenter));
 }
 
 // one of the next few raw deltas includes the warp distance, which would bounce back onto this computer

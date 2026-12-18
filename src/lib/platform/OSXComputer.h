@@ -166,6 +166,8 @@ private:
   void recaptureCursor();
   //! Stops recapturing on screen lock and display wake
   void removeRecaptureObservers();
+  //! Where the cursor waits while away: mid-edge of the outermost display, on an edge without the Dock
+  CGPoint parkPoint() const;
   //! Makes the next mouse deltas discount a warp from \p from to the park point
   void expectWarpFrom(CGPoint from);
   //! Warps the cursor back to the park point and freezes it there, after it moved to \p from
