@@ -95,6 +95,14 @@ static void setBlankCursorNow()
   }
 }
 
+// from the event tap thread, which mustn't wait on the main thread
+static void setBlankCursorLater()
+{
+  dispatch_async(dispatch_get_main_queue(), ^{
+    setBlankCursor();
+  });
+}
+
 static void removeCursorShields()
 {
   for (NSWindow *shield in s_cursorShields) {
@@ -1184,12 +1192,19 @@ bool OSXComputer::onMouseMove(CGEventRef event)
       m_warpPendingEvents = kWarpPendingEventLimit;
     }
 
-    // the dock refuses the hide in leave(), and keeps refusing for a while after a slow approach
+    // the dock refuses the hide in leave(), and keeps refusing for a while after a slow approach. later, the lock
+    // screen shows the cursor, and so does the drawn pointer crossing onto another display: it can move with the
+    // mouse while the cursor position stays parked, which the drift check above can't see
+    if (m_rehideAttempts == 0 && CGCursorIsVisible()) {
+      LOG_DEBUG("cursor shown while away, hiding it again");
+      m_rehideAttempts = 1;
+      setBlankCursorLater();
+    }
     if (m_rehideAttempts > 0) {
       CGDisplayShowCursor(m_displayID);
       CGDisplayHideCursor(m_displayID);
       if (!CGCursorIsVisible()) {
-        LOG_DEBUG("re-hid cursor after parking, attempts: %d", m_rehideAttempts);
+        LOG_DEBUG("re-hid cursor while away, attempts: %d", m_rehideAttempts);
         m_rehideAttempts = 0;
       } else {
         m_rehideAttempts++;
