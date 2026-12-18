@@ -103,7 +103,6 @@ static void setBlankCursorLater()
   });
 }
 
-// transparent, above everything (the dock included) on every space, and taking the mouse
 static NSWindow *newMouseBlockingWindow(NSRect frame)
 {
   NSWindow *window = [[NSWindow alloc] initWithContentRect:frame
@@ -190,7 +189,7 @@ static bool isOnEdge(CGPoint point, CGRect display, DockEdge edge)
   return false;
 }
 
-// the display the dock is showing on. its window covers that whole display, so its bounds only say which display
+// the dock's window covers the whole display it shows on, so its bounds only say which display
 static CGRect dockDisplay()
 {
   CFArrayRef windows = CGWindowListCopyWindowInfo(
@@ -222,8 +221,7 @@ static CGRect dockDisplay()
   return display;
 }
 
-// whether the point is on the dock's edge of the display the dock is showing on. the window list is slow, so only
-// read when the point is on that edge of some display
+// the window list is slow, so only read when the point is on the dock's edge of some display
 static bool isOnDockEdge(CGPoint point)
 {
   const DockEdge edge = dockEdge();
@@ -415,7 +413,7 @@ OSXComputer::OSXComputer(IEventQueue *events, bool isPrimary, bool enableLangSyn
       recaptureCursor();
     });
     void (^recapture)(NSNotification *) = ^(NSNotification *notification) {
-      LOG_DEBUG("recapture after: %s", notification.name.UTF8String);
+      LOG_DEBUG("recapture after: '%s'", notification.name.UTF8String);
       m_events->addEvent(Event(EventTypes::OsxComputerRecaptureCursor, getEventTarget()));
     };
     m_screensDidWakeObserver =
