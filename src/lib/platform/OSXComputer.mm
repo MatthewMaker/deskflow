@@ -43,6 +43,7 @@
 #include <libproc.h>
 #include <mach-o/dyld.h>
 #include <math.h>
+#include <utility>
 #include <vector>
 
 #pragma clang diagnostic push
@@ -68,6 +69,7 @@ static const double kCarbonLoopWaitTimeout = 10.0;
 // only use these on the main thread: macOS requires that for windows and cursors, and there's no lock
 static NSMutableArray<NSWindow *> *s_cursorShields = nil;
 static NSCursor *s_blankCursor = nil;
+static bool s_shieldsWanted = false; // there may be none even so, if we leave while the displays sleep
 
 // Synthetic mouse button and drag events require event numbers on macOS 27 and later.
 static inline bool needsEventNumber()
@@ -148,6 +150,13 @@ static void setBlankCursorLater()
   });
 }
 
+// cocoa's y is up from the bottom of the primary display
+static NSRect cocoaRect(CGRect rect)
+{
+  const CGFloat primaryHeight = CGDisplayBounds(CGMainDisplayID()).size.height;
+  return NSMakeRect(rect.origin.x, primaryHeight - CGRectGetMaxY(rect), rect.size.width, rect.size.height);
+}
+
 static NSWindow *newMouseBlockingWindow(NSRect frame)
 {
   NSWindow *window = [[NSWindow alloc] initWithContentRect:frame
@@ -179,12 +188,18 @@ static void removeCursorShields()
 static void showCursorShields()
 {
   dispatch_async(dispatch_get_main_queue(), ^{
+    s_shieldsWanted = true;
     if (s_cursorShields == nil) {
       s_cursorShields = [[NSMutableArray alloc] init];
     }
-    removeCursorShields();
-    for (NSScreen *screen in NSScreen.screens) {
-      NSWindow *shield = newMouseBlockingWindow(screen.frame);
+    // not from NSScreen, which may lag behind a display change
+    const auto displays = activeDisplayBounds();
+    // none are active while they sleep, and the old shields are still right if they wake unchanged
+    if (!displays.empty()) {
+      removeCursorShields();
+    }
+    for (const CGRect &bounds : displays) {
+      NSWindow *shield = newMouseBlockingWindow(cocoaRect(bounds));
       [s_cursorShields addObject:shield];
       [shield release];
     }
@@ -249,9 +264,7 @@ static NSWindow *s_parkGuard = nil;
 static void placeParkGuard(CGPoint park)
 {
   dispatch_async(dispatch_get_main_queue(), ^{
-    // cocoa's y is up from the bottom of the primary display
-    const CGFloat primaryHeight = CGDisplayBounds(CGMainDisplayID()).size.height;
-    const NSRect frame = NSMakeRect(park.x, primaryHeight - (park.y + 1), 1, 2);
+    const NSRect frame = cocoaRect(CGRectMake(park.x, park.y - 1, 1, 2));
     if (s_parkGuard != nil && NSEqualRects(s_parkGuard.frame, frame)) {
       return;
     }
@@ -320,8 +333,7 @@ static void closeMissionControl()
       // it takes a moment to close, and an escape after that would reach an app
       static std::chrono::steady_clock::time_point s_nextEscape;
       const auto now = std::chrono::steady_clock::now();
-      const bool away = s_cursorShields.count > 0;
-      if (open && away && now >= s_nextEscape) {
+      if (open && s_shieldsWanted && now >= s_nextEscape) {
         s_nextEscape = now + std::chrono::seconds(1);
         LOG_DEBUG("closing mission control, which keeps the cursor visible");
         postLocalEscape(0);
@@ -334,11 +346,11 @@ static void closeMissionControl()
 static void hideCursorShields()
 {
   dispatch_async(dispatch_get_main_queue(), ^{
-    const bool wereShown = s_cursorShields.count > 0;
+    const bool wereWanted = std::exchange(s_shieldsWanted, false);
     removeCursorShields();
 
     // undo the blank image, since not every window under the cursor sets its own when it moves
-    if (wereShown) {
+    if (wereWanted) {
       [NSCursor.arrowCursor set];
     }
   });
@@ -433,7 +445,8 @@ OSXComputer::OSXComputer(IEventQueue *events, bool isPrimary, bool enableLangSyn
       handleConfirmSleep(e);
     });
 
-    // locking the screen and waking the displays undo the capture from leave(): the cursor is shown, and the
+    // a display change can remove the park point and leaves the shields on the old layout. locking the screen and
+    // waking the displays undo the capture from leave(): the cursor is shown, and the
     // pointer drawn on screen follows the mouse even though the cursor position stays parked, so the shield
     // and the drift check in onMouseMove can't catch it
     m_events->addHandler(EventTypes::OsxComputerRecaptureCursor, getEventTarget(), [this](const auto &) {
@@ -990,7 +1003,8 @@ void OSXComputer::hideCursor()
 void OSXComputer::enable()
 {
   if (m_isPrimary) {
-    placeParkGuard(parkPoint());
+    m_parkedCursor = parkPoint();
+    placeParkGuard(m_parkedCursor);
   }
 
   // watch the clipboard
@@ -1147,6 +1161,7 @@ void OSXComputer::leave()
   const CGPoint exit = liveCursorPosition();
 
   setBlankCursorNow();
+  m_motionEventsToDrop = 0;
   expectWarpFrom(exit);
 
   // away before the warp, so no event reaches an app at the park point: from here the tap sends them all to the
@@ -1409,6 +1424,13 @@ bool OSXComputer::onMouseMove(CGEventRef event)
       }
     }
 
+    if (m_motionEventsToDrop > 0) {
+      m_motionEventsToDrop--;
+      m_warpPendingEvents = 0;
+      LOG_DEBUG("dropping mouse delta after recapture: %+d,%+d", dx, dy);
+      return true;
+    }
+
     // usually the first event after the warp carries it, but not always, so only remove it from one that looks like it
     if (m_warpPendingEvents > 0) {
       const auto realDx = dx - (int32_t)lround(m_warpDelta.x);
@@ -1480,9 +1502,9 @@ void OSXComputer::displayReconfigurationCallback(
     LOG_VERBOSE("event: computer changed shape; refreshing dimensions");
     if (!computer->updateComputerShape(displayID, flags)) {
       LOG_ERR("failed to update computer shape during display reconfiguration");
-    }
-    if (computer->m_isPrimary) {
+    } else if (computer->m_isPrimary) {
       placeParkGuard(computer->parkPoint());
+      computer->m_events->addEvent(Event(EventTypes::OsxComputerRecaptureCursor, computer->getEventTarget()));
     }
   }
 }
@@ -1941,7 +1963,8 @@ void OSXComputer::removeRecaptureObservers()
 
 CGPoint OSXComputer::parkPoint() const
 {
-  return parkPointOffScreenEdge(CGPointMake(m_xCenter, m_yCenter));
+  // while the displays sleep there's no edge to choose, so keep the last one
+  return parkPointOffScreenEdge(m_parkedCursor);
 }
 
 // one of the next few raw deltas includes the warp distance, which would bounce back onto this computer
@@ -1966,6 +1989,13 @@ void OSXComputer::recaptureCursor()
     return;
   }
 
+  // while the cursor is frozen, macOS seems to keep a hidden position that follows the mouse, and the next warp's raw
+  // delta starts from there. set before the park point changes, since onMouseMove can then warp first
+  m_motionEventsToDrop = kWarpPendingEventLimit;
+
+  // the old park point may be on a display that's gone, where the cursor can't be pinned
+  m_parkedCursor = parkPoint();
+
   // macOS also resets the blank cursor image, which the shields set again
   showCursorShields();
 
@@ -1975,6 +2005,7 @@ void OSXComputer::recaptureCursor()
   // also freezes it again, which the lock or wake may have undone
   const CGPoint live = liveCursorPosition();
   pinCursorAtPark(live);
+  m_motionEventsToDrop = kWarpPendingEventLimit;
 
   LOG_DEBUG("recaptured cursor while away, was at: %.2f,%.2f, visible: %d", live.x, live.y, !hidden);
 }

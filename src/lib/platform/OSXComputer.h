@@ -271,6 +271,9 @@ private:
   int m_warpPendingEvents = 0;
   int m_rehideAttempts = 0;
   CGPoint m_warpDelta = CGPointZero;
+
+  // after a recapture the warp distance in the raw deltas is unknown, so the next few are dropped instead
+  std::atomic<int> m_motionEventsToDrop = 0;
   void *m_screensDidWakeObserver = nullptr; // NSWorkspace observer token, retained
   void *m_screenLockedObserver = nullptr;   // NSDistributedNotificationCenter observer token, retained
 
