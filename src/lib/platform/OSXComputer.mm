@@ -38,6 +38,7 @@
 #include <AvailabilityMacros.h>
 #include <IOKit/hidsystem/event_status_driver.h>
 #include <algorithm>
+#include <chrono>
 #include <dispatch/dispatch.h>
 #include <libproc.h>
 #include <mach-o/dyld.h>
@@ -80,6 +81,17 @@ static CGPoint liveCursorPosition()
   const CGPoint position = CGEventGetLocation(event);
   CFRelease(event);
   return position;
+}
+
+// below our hid tap, so the client doesn't get it
+static void postLocalEscape(CGEventFlags flags)
+{
+  for (const bool down : {true, false}) {
+    CGEventRef escape = CGEventCreateKeyboardEvent(nullptr, kVK_Escape, down);
+    CGEventSetFlags(escape, flags);
+    CGEventPost(kCGSessionEventTap, escape);
+    CFRelease(escape);
+  }
 }
 
 // the show keeps the hide count balanced, so that one show in enter() is enough
@@ -320,6 +332,63 @@ static void removeParkGuard()
     [s_parkGuard orderOut:nil];
     [s_parkGuard release];
     s_parkGuard = nil;
+  });
+}
+
+// the dock has an accessibility element with one of these identifiers while mission control or app exposé is open.
+// undocumented, but nothing documented tells: exposé is meant to hide transient windows, but they often stay visible
+static bool isMissionControlOpen()
+{
+  NSRunningApplication *dock =
+      [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.dock"].firstObject;
+  if (dock == nil) {
+    return false;
+  }
+
+  AXUIElementRef element = AXUIElementCreateApplication(dock.processIdentifier);
+  AXUIElementSetMessagingTimeout(element, 0.5);
+  CFTypeRef children = nullptr;
+  AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, &children);
+  CFRelease(element);
+
+  bool open = false;
+  for (id child in (NSArray *)children) {
+    CFTypeRef identifier = nullptr;
+    AXUIElementCopyAttributeValue((AXUIElementRef)child, kAXIdentifierAttribute, &identifier);
+    open = open || [@[ @"mc", @"appexpose" ] containsObject:(id)identifier ?: @""];
+    if (identifier != nullptr) {
+      CFRelease(identifier);
+    }
+  }
+  if (children != nullptr) {
+    CFRelease(children);
+  }
+  return open;
+}
+
+// macOS refuses every hide while mission control or app exposé is open, whether from a hot corner, the keyboard or the
+// trackpad. called on the event tap thread, which mustn't wait on the dock
+static void closeMissionControl()
+{
+  static std::atomic<bool> s_checking = false;
+  if (s_checking.exchange(true)) {
+    return;
+  }
+
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    const bool open = isMissionControlOpen();
+    dispatch_async(dispatch_get_main_queue(), ^{
+      // it takes a moment to close, and an escape after that would reach an app
+      static std::chrono::steady_clock::time_point s_nextEscape;
+      const auto now = std::chrono::steady_clock::now();
+      const bool away = s_cursorShields.count > 0;
+      if (open && away && now >= s_nextEscape) {
+        s_nextEscape = now + std::chrono::seconds(1);
+        LOG_DEBUG("closing mission control, which keeps the cursor visible");
+        postLocalEscape(0);
+      }
+      s_checking = false;
+    });
   });
 }
 
@@ -1132,16 +1201,11 @@ void OSXComputer::leave()
   m_parkedCursor = parkPoint();
 
   // away from this computer we never see Command released (the client gets it), so an open app switcher would
-  // stay up and keep the cursor visible. cancel it, below our hid tap so the client doesn't get the escape.
+  // stay up and keep the cursor visible. cancel it.
   // the switcher can't be open without Command held, which also covers a Command release the tap missed
   const bool commandHeld = (CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & kCGEventFlagMaskCommand) != 0;
   if (m_appSwitcherOpen.exchange(false) && commandHeld) {
-    for (const bool down : {true, false}) {
-      CGEventRef escape = CGEventCreateKeyboardEvent(nullptr, kVK_Escape, down);
-      CGEventSetFlags(escape, kCGEventFlagMaskCommand);
-      CGEventPost(kCGSessionEventTap, escape);
-      CFRelease(escape);
-    }
+    postLocalEscape(kCGEventFlagMaskCommand);
     LOG_DEBUG("closing app switcher");
   }
 
@@ -1409,6 +1473,7 @@ bool OSXComputer::onMouseMove(CGEventRef event)
         m_rehideAttempts = 0;
       } else {
         m_rehideAttempts++;
+        closeMissionControl();
       }
     }
 
