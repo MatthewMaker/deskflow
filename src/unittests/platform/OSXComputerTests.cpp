@@ -20,7 +20,6 @@ struct FakeCursor
   int hideCount = 0;
   bool away = true;
   bool shownByMacOS = false;
-  bool refusesHide = false;
   std::function<void()> onShow;
 
   OSXComputer::CursorHideDeps deps()
@@ -36,9 +35,8 @@ struct FakeCursor
         .hide =
             [this] {
               ++hideCount;
-              shownByMacOS = shownByMacOS && refusesHide;
+              shownByMacOS = false;
             },
-        .isVisible = [this] { return hideCount == 0 || shownByMacOS || refusesHide; },
         .isAway = [this] { return away; },
     };
   }
@@ -98,9 +96,9 @@ void OSXComputerTests::rehideCursorWith_shownByMacOS_hidesAgain()
 {
   FakeCursor cursor{.hideCount = 1, .shownByMacOS = true};
 
-  const bool hidden = OSXComputer::rehideCursorWith(cursor.deps());
+  OSXComputer::rehideCursorWith(cursor.deps());
 
-  QVERIFY(hidden);
+  QVERIFY(!cursor.shownByMacOS);
 }
 
 void OSXComputerTests::rehideCursorWith_away_keepsHideCount()
@@ -135,15 +133,6 @@ void OSXComputerTests::rehideCursorWith_returnedBetweenShowAndHide_leavesCursorS
   OSXComputer::rehideCursorWith(deps);
 
   QCOMPARE(cursor.hideCount, 0);
-}
-
-void OSXComputerTests::rehideCursorWith_hideRefused_reportsVisible()
-{
-  FakeCursor cursor{.hideCount = 1, .refusesHide = true};
-
-  const bool hidden = OSXComputer::rehideCursorWith(cursor.deps());
-
-  QVERIFY(!hidden);
 }
 
 void OSXComputerTests::parkPointOnEdge_oneDisplay_middleOfRightEdge()

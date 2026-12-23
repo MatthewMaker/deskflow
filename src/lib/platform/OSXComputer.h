@@ -109,13 +109,11 @@ public:
   {
     std::function<void()> show;
     std::function<void()> hide;
-    std::function<bool()> isVisible;
     std::function<bool()> isAway;
   };
 
-  //! Hides the cursor again if macOS showed it, and returns whether it's hidden. Shows it instead if a return came
-  //! first
-  static bool rehideCursorWith(const CursorHideDeps &deps);
+  //! Hides the cursor again if macOS showed it, keeping the hide count. Shows it instead if a return came first
+  static void rehideCursorWith(const CursorHideDeps &deps);
 
   //! The middle of the rightmost right edge, or of the lowest bottom edge if the Dock is on the right. \p fallback
   //! if there are no displays
@@ -300,7 +298,6 @@ private:
 
   bool m_cursorHidden;
   std::atomic<bool> m_appSwitcherOpen = false; // written by the event tap thread, read in leave()
-  std::atomic<int> m_rehideAttempts = 0;
 
   // the event tap thread uses these too. never held during a call to macOS, which could stall the tap
   mutable std::mutex m_parkMutex;

@@ -105,12 +105,11 @@ static void postLocalEscape(CGEventFlags flags)
   }
 }
 
-static bool rehideCursor(CGDirectDisplayID display)
+static void rehideCursor(CGDirectDisplayID display)
 {
-  return OSXComputer::rehideCursorWith(
+  OSXComputer::rehideCursorWith(
       {.show = [display] { CGDisplayShowCursor(display); },
        .hide = [display] { CGDisplayHideCursor(display); },
-       .isVisible = [] { return CGCursorIsVisible() != 0; },
        .isAway = [] { return s_away.load(); }}
   );
 }
@@ -154,10 +153,28 @@ static void setBlankCursorNow()
 }
 
 // from the event tap thread, which mustn't wait on the main thread
-static void setBlankCursorLater()
+// often enough that a cursor macOS shows is gone before it's noticed, rarely enough to cost little on the main thread
+static constexpr auto BlankRehideInterval = std::chrono::milliseconds(50);
+
+// macOS doesn't reliably say when it shows the cursor, so hide it again whether or not it did. the blank image goes
+// first, so the show in between can't flicker. at most one waits on the main thread, so a busy one doesn't build up
+// late ones. event tap thread only
+static void rehideBlankLater(CGDirectDisplayID display)
 {
+  static std::atomic<bool> s_pending = false;
+  static std::chrono::steady_clock::time_point s_next;
+  const auto now = std::chrono::steady_clock::now();
+  if (now < s_next || s_pending.exchange(true)) {
+    return;
+  }
+  s_next = now + BlankRehideInterval;
   dispatch_async(dispatch_get_main_queue(), ^{
+    s_pending = false;
+    if (!s_away) {
+      return;
+    }
     setBlankCursor();
+    rehideCursor(display);
   });
 }
 
@@ -340,9 +357,9 @@ static void onExposeNotification(AXObserverRef, AXUIElementRef, CFStringRef noti
     return;
   }
   setBlankCursor();
-  // the display is ignored. if this fails, onMouseMove sees the cursor visible and keeps trying
-  const bool hidden = rehideCursor(kCGDirectMainDisplay);
-  LOG_DEBUG("mission control closed, re-hid cursor: %d", hidden);
+  // the display is ignored
+  rehideCursor(kCGDirectMainDisplay);
+  LOG_DEBUG("mission control closed, re-hid cursor");
 }
 
 // main thread only
@@ -1175,7 +1192,6 @@ void OSXComputer::enter()
 
   if (m_isPrimary) {
     hideCursorShields();
-    m_rehideAttempts = 0;
 
     // re-couple the mouse to the cursor, undoing the capture from leave()
     CGAssociateMouseAndMouseCursorPosition(true);
@@ -1248,7 +1264,6 @@ void OSXComputer::leave()
 
   showCursorShields();
   placeParkGuard(park); // in case the dock moved since, for the next leave
-  m_rehideAttempts = 1;
 
   // escape works if it has finished opening. if it's still opening, the dock tells us when it has
   watchMissionControl();
@@ -1330,7 +1345,7 @@ bool OSXComputer::appSwitcherOpenAfter(bool open, CGEventType type, CGKeyCode ke
 }
 
 // the show keeps the hide count balanced, so that one show in enter() is enough
-bool OSXComputer::rehideCursorWith(const CursorHideDeps &deps)
+void OSXComputer::rehideCursorWith(const CursorHideDeps &deps)
 {
   deps.show();
   deps.hide();
@@ -1340,9 +1355,7 @@ bool OSXComputer::rehideCursorWith(const CursorHideDeps &deps)
   if (!deps.isAway()) {
     deps.show();
     LOG_DEBUG("returned while hiding the cursor again, showed it");
-    return true;
   }
-  return !deps.isVisible();
 }
 
 // if anything shows the cursor here, as the lock screen does, only the tip of the arrow is on screen. mid-edge is clear
@@ -1507,20 +1520,7 @@ bool OSXComputer::onMouseMove(CGEventRef event)
 
     // the dock refuses the hide in leave(), and keeps refusing for a while after a slow approach. later, the lock
     // screen shows the cursor, and so does crossing onto another display, while the reported position stays parked
-    if (m_rehideAttempts == 0 && CGCursorIsVisible()) {
-      LOG_DEBUG("cursor shown while away, hiding it again");
-      m_rehideAttempts = 1;
-      setBlankCursorLater();
-    }
-    if (m_rehideAttempts > 0) {
-      if (rehideCursor(m_displayID)) {
-        LOG_DEBUG("re-hid cursor while away, attempts: %d", m_rehideAttempts.load());
-        m_rehideAttempts = 0;
-      } else {
-        m_rehideAttempts++;
-        closeMissionControl();
-      }
-    }
+    rehideBlankLater(m_displayID);
 
     std::unique_lock lock(m_parkMutex);
     // usually the first event after the warp carries it, but not always, so only remove it from one that looks like it
@@ -2121,14 +2121,14 @@ void OSXComputer::recaptureCursor()
   // macOS also resets the blank cursor image, which the shields set again
   showCursorShields();
 
-  // if this fails, onMouseMove keeps trying
-  const bool hidden = rehideCursor(m_displayID);
+  // if macOS refuses, onMouseMove keeps trying
+  rehideCursor(m_displayID);
 
   // also freezes it again, which the lock or wake may have undone
   const CGPoint live = liveCursorPosition();
   pinCursorAtPark(live);
 
-  LOG_DEBUG("recaptured cursor while away, was at: %.2f,%.2f, visible: %d", live.x, live.y, !hidden);
+  LOG_DEBUG("recaptured cursor while away, was at: %.2f,%.2f", live.x, live.y);
 }
 
 bool OSXComputer::checkAXPermissions()
